@@ -1,5 +1,5 @@
 # project-ncRenterCostBurden
-# What Explains Renter Cost Burden Across North Carolina?
+## What Explains Renter Cost Burden Across North Carolina?
 
 A spatial analysis of 1,834 NC census tracts using ACS 5-year data (2019–2023), built in R.
 
