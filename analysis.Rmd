@@ -1,0 +1,620 @@
+---
+title: "What Explains Renter Cost Burden Across North Carolina? A Spatial Analysis of Census Tracts, 2019–2023"
+author: "Shanysa Jain"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 5)
+```
+
+```{r libraries}
+library(tidyverse)   # data wrangling and ggplot2
+library(tidycensus)  # Census API
+library(sf)          # spatial data
+library(tmap)        # maps
+library(spdep)       # neighbors, Moran's I, Getis-Ord Gi*
+library(knitr)       # tables
+
+options(tigris_use_cache = TRUE)
+tmap_mode("plot")
+
+# The Census API key is installed once in the Console with
+# census_api_key("YOUR_KEY", install = TRUE), so it is not stored in this file
+```
+
+```{r helper-functions}
+# Mode of a continuous variable: most common value after rounding to a whole number
+get_mode <- function(x) {
+  rounded <- round(x, 0)
+  values <- unique(rounded)
+  values[which.max(tabulate(match(rounded, values)))]
+}
+
+# One row of descriptive statistics for a variable
+describe_var <- function(x, label) {
+  tibble(
+    Variable = label,
+    Mean     = mean(x),
+    Median   = median(x),
+    Mode     = get_mode(x),
+    SD       = sd(x),
+    Min      = min(x),
+    Max      = max(x),
+    IQR      = IQR(x)
+  )
+}
+
+# Moran's I rule of thumb from Lecture 22
+moran_strength <- function(i) {
+  case_when(
+    i > 0.5   ~ "Highly clustered",
+    i > 0.3   ~ "Moderately clustered",
+    i > 0.1   ~ "Slightly clustered",
+    i > 0     ~ "Barely clustered (close to random)",
+    i >= -0.1 ~ "Barely dispersed (close to random)",
+    i >= -0.3 ~ "Slightly dispersed",
+    i >= -0.5 ~ "Moderately dispersed",
+    TRUE      ~ "Highly dispersed"
+  )
+}
+
+# Author and data credit shown on every map
+map_credit <- "Map: Shanysa Jain | Data: U.S. Census Bureau, ACS 5-year estimates 2019-2023"
+
+# Readable labels for every variable
+var_labels <- c(
+  rent_burden = "Rent burden (%)",
+  med_income  = "Median household income ($1,000s)",
+  pct_student = "Enrolled in college or grad school (%)",
+  unemp_rate  = "Unemployment rate (%)",
+  pct_renter  = "Renter-occupied households (%)"
+)
+```
+
+# Introduction
+
+**Research question:** *What explains variation in renter cost burden across North Carolina census tracts in 2019–2023, and where are the hot spots and cold spots of rent burden?*
+
+A renter household is "cost burdened" when it spends more than 30% of its income on rent and utilities. Cost-burdened households have less money left for food, transportation, health care and savings, so rent burden is one of the clearest measures of whether housing is affordable. Nationally, rent burden reached a record high in the early 2020s, and North Carolina's fast-growing metro areas, coastal communities and college towns make it an especially useful place to study. Rent burden is not spread evenly across a state, though. It depends on local incomes, labor markets, the mix of renters and owners, and the presence of large student populations.
+
+This project studies North Carolina census tracts using American Community Survey (ACS) 5-year estimates for 2019–2023. It asks two connected questions. First, using linear regression, how do median household income, the share of residents enrolled in college, the unemployment rate and the share of households that rent explain differences in rent burden between tracts? Second, using global and local measures of spatial autocorrelation, where in the state do high and low rent burdens cluster? Knowing which factors matter, and where burden concentrates, can help local governments and housing organizations decide where affordable housing support is needed most.
+
+# Background
+
+The 30% threshold comes from federal housing policy. The U.S. Department of Housing and Urban Development (HUD) defines cost-burdened families as those who pay more than 30% of their income for housing, and severely cost-burdened families as those who pay more than 50% (HUD, 2014). HUD notes that the 30% rule has limits: a household earning $20,000 a year will struggle at 30% far more than a high-income household, because the remaining 70% is a much smaller amount of money (HUD, 2014). This matters for this project because rent burden is calculated from income, so income is expected to be one of its strongest predictors.
+
+Rent burden has grown quickly in recent years. According to the Joint Center for Housing Studies of Harvard University (2024), the number of cost-burdened renter households reached a record 22.4 million in 2022, an increase of 2 million since 2019, which means about half of all U.S. renter households were cost burdened. The report links this to rents rising much faster than renters' incomes. Because the ACS 2019–2023 estimates used here cover the same period of rapid rent growth, they capture these pandemic-era changes in North Carolina.
+
+College students are a special case. Smith and Holt (2007) describe "studentification," the process by which large student populations concentrate in certain neighborhoods of university towns and reshape local housing markets, often pushing up demand for rental housing. Students also tend to report low incomes, since many are supported by family, loans or part-time work. As a result, tracts near universities may show very high measured rent burden even if many residents are not in financial hardship in the usual sense. Including the share of residents enrolled in college lets the model separate this student effect from other drivers of burden.
+
+Finally, housing markets are local, so nearby tracts are likely to have similar rent burdens. Tobler's (1970) first law of geography states that near things are more related than distant things. This spatial autocorrelation means tract observations are not fully independent, which can make standard regression p-values overconfident. For this reason the analysis tests the regression residuals for clustering with Moran's I and uses the Getis-Ord Gi\* statistic (Getis & Ord, 1992) to find where high and low rent burdens cluster.
+
+# Data and Methods
+
+## Data source
+
+All data come from the U.S. Census Bureau's American Community Survey 5-year estimates for 2019–2023, the most recent 5-year release. The data are pulled directly from the Census API with the `tidycensus` package (Walker, 2023), which also returns the tract boundaries (`geometry = TRUE`), so anyone with a free Census API key can rerun this report. The unit of analysis is the census tract. Tracts typically contain 1,200 to 8,000 people, which is detailed enough to separate neighborhoods within cities and college towns.
+
+| Variable | Meaning | ACS table |
+|---|---|---|
+| **Rent burden (dependent)** | % of renter households paying 30% or more of household income on gross rent (rent plus utilities) | B25070 |
+| Median household income | Median household income, in thousands of dollars | B19013 |
+| College enrollment | % of residents age 3+ enrolled in undergraduate, graduate or professional school | B14001 |
+| Unemployment rate | % of the civilian labor force that is unemployed | B23025 |
+| Renter share | % of occupied housing units that are renter-occupied | B25003 |
+
+With `output = "wide"`, each variable has an estimate column ending in `E` and a margin of error column ending in `M`.
+
+```{r get-data, results = "hide"}
+acs_vars <- c(
+  med_income      = "B19013_001",  # median household income
+  pop3plus        = "B14001_001",  # population 3+ (school enrollment universe)
+  undergrad       = "B14001_008",  # enrolled in college, undergraduate
+  grad            = "B14001_009",  # enrolled in graduate or professional school
+  labor_force     = "B23025_003",  # civilian labor force
+  unemployed      = "B23025_005",  # unemployed
+  occ_units       = "B25003_001",  # occupied housing units
+  renter_units    = "B25003_003",  # renter-occupied housing units
+  rent_total      = "B25070_001",  # renter households (gross rent as % of income)
+  rb_30_35        = "B25070_007",  # 30.0 to 34.9 percent
+  rb_35_40        = "B25070_008",  # 35.0 to 39.9 percent
+  rb_40_50        = "B25070_009",  # 40.0 to 49.9 percent
+  rb_50plus       = "B25070_010",  # 50.0 percent or more
+  rb_not_computed = "B25070_011"   # not computed
+)
+
+nc_raw <- get_acs(
+  geography = "tract",
+  state     = "NC",
+  variables = acs_vars,
+  year      = 2023,
+  survey    = "acs5",
+  geometry  = TRUE,
+  output    = "wide"   # estimates end in E, margins of error end in M
+)
+```
+
+```{r raw-count}
+nrow(nc_raw)   # number of tracts downloaded
+```
+
+## Tidying the data
+
+The raw download contains 2,672 North Carolina census tracts. The steps below turn the raw counts into percentages and remove tracts whose estimates are missing or unreliable.
+
+1. **Rent burden** is the sum of the four "30% or more" categories divided by all renter households whose burden could be computed (the total minus the "not computed" group, which includes households with no income or no cash rent).
+2. **Margin of error.** Following Lecture 17, the margins of error of the four categories are combined with the same formula as `moe_sum()`, and `moe_prop()` gives the margin of error of the final percentage.
+3. **Coefficient of variation (CV).** The CV, `(moe / 1.645) / estimate * 100`, measures how large the sampling error is compared with the estimate. Tracts with a rent burden CV above 40% are removed because their estimates are too uncertain to analyze.
+4. Tracts with no geometry (12 water-only tracts) and tracts with missing values (no renters, no income estimate or no population) are removed.
+5. The data are projected to **NAD83 / North Carolina State Plane (EPSG:32119)**, the projection designed for North Carolina (Lecture 12).
+
+Of the 2,660 tracts with geometry, 37 were removed for missing values and 789 were removed because their rent burden CV was above 40%. The final dataset has **1,834 tracts (68.9%)**. The CV filter removes a large share of tracts, mostly ones with few renter households, where the ACS sample is too small for a reliable estimate. These removed tracts appear in grey on the maps (dark grey on the residual and hot-spot maps). Each map carries an author and data credit in its lower-left corner.
+
+```{r tidy-data}
+nc_all <- nc_raw |>
+  mutate(
+    burden_num      = rb_30_35E + rb_35_40E + rb_40_50E + rb_50plusE,
+    burden_num_moe  = sqrt(rb_30_35M^2 + rb_35_40M^2 + rb_40_50M^2 + rb_50plusM^2),
+    burden_den      = rent_totalE - rb_not_computedE,
+    burden_den_moe  = sqrt(rent_totalM^2 + rb_not_computedM^2),
+    rent_burden     = burden_num / burden_den * 100,
+    rent_burden_moe = moe_prop(burden_num, burden_den, burden_num_moe, burden_den_moe) * 100,
+    rent_burden_cv  = (rent_burden_moe / 1.645) / rent_burden * 100,
+    med_income  = med_incomeE / 1000,
+    pct_student = (undergradE + gradE) / pop3plusE * 100,
+    unemp_rate  = unemployedE / labor_forceE * 100,
+    pct_renter  = renter_unitsE / occ_unitsE * 100,
+    county      = trimws(sapply(strsplit(NAME, "[;,]"), function(parts) parts[2]))
+  ) |>
+  select(GEOID, NAME, county, rent_burden, rent_burden_moe, rent_burden_cv,
+         med_income, pct_student, unemp_rate, pct_renter) |>
+  filter(!st_is_empty(geometry)) |>
+  st_transform(32119)
+
+nc_complete <- nc_all |>
+  drop_na(rent_burden, med_income, pct_student, unemp_rate, pct_renter) |>
+  filter(if_all(c(rent_burden, med_income, pct_student, unemp_rate, pct_renter), is.finite))
+
+nc <- nc_complete |>
+  filter(rent_burden_cv <= 40)
+
+tibble(
+  Step   = c("All tracts", "Removed: missing values", "Removed: CV above 40%", "Final dataset"),
+  Tracts = c(nrow(nc_all), nrow(nc_all) - nrow(nc_complete),
+             nrow(nc_complete) - nrow(nc), nrow(nc))
+) |>
+  kable(caption = "Tracts removed during tidying")
+
+st_crs(nc)$Name
+```
+
+```{r data-example}
+nc |>
+  st_drop_geometry() |>
+  select(NAME, rent_burden, med_income, pct_student, unemp_rate, pct_renter) |>
+  head(8) |>
+  kable(digits = 1,
+        col.names = c("Tract", "Rent burden (%)", "Median income ($1,000s)",
+                      "College enrolled (%)", "Unemployment (%)", "Renters (%)"),
+        caption = "Example rows of the cleaned tract data")
+```
+
+## Exploratory data analysis
+
+### Descriptive statistics
+
+```{r descriptive-stats}
+nc_df <- nc |> st_drop_geometry()
+
+bind_rows(
+  describe_var(nc_df$rent_burden, var_labels["rent_burden"]),
+  describe_var(nc_df$med_income,  var_labels["med_income"]),
+  describe_var(nc_df$pct_student, var_labels["pct_student"]),
+  describe_var(nc_df$unemp_rate,  var_labels["unemp_rate"]),
+  describe_var(nc_df$pct_renter,  var_labels["pct_renter"])
+) |>
+  kable(digits = 1,
+        caption = "Descriptive statistics, NC census tracts, ACS 2019–2023 (mode = most common value rounded to a whole number)")
+```
+
+The average tract has a rent burden of **50.5%** and the median is **49.8%**, so in a typical North Carolina tract about half of renter households are cost burdened, almost exactly the national share reported by the Joint Center for Housing Studies (2024). Rent burden varies widely between tracts, from 10.5% to 100%, with a standard deviation of 14.7 percentage points.
+
+Median household income averages $67,800 per tract (median $61,500) and ranges from $13,000 to $250,000. The maximum is not a real value: the ACS top-codes median household income at $250,000, so any tract whose median is $250,000 or more is recorded at that cap. This slightly understates income in the wealthiest tracts, and the mean income would be a little higher without it. College enrollment has a median of only 4.9% but a maximum of 97.4%, which shows that a small number of tracts near universities are dominated by students. The average unemployment rate is 5.4%, and renters make up 40.6% of households in the average tract.
+
+### Distributions
+
+```{r histograms, fig.height = 7}
+nc_long <- nc_df |>
+  select(GEOID, all_of(names(var_labels))) |>
+  pivot_longer(-GEOID, names_to = "variable", values_to = "value") |>
+  mutate(variable = factor(var_labels[variable], levels = var_labels))
+
+ggplot(nc_long, aes(x = value)) +
+  geom_histogram(bins = 30, fill = "#3b6e8f", color = "white") +
+  facet_wrap(~ variable, scales = "free", ncol = 2) +
+  labs(title = "Distributions of all variables, NC census tracts, ACS 2019-2023",
+       x = "Value", y = "Number of tracts") +
+  theme_minimal()
+```
+
+```{r boxplots, fig.height = 4.5}
+ggplot(nc_long, aes(x = "", y = value)) +
+  geom_boxplot(fill = "#a8c5d9", outlier.alpha = 0.3) +
+  facet_wrap(~ variable, scales = "free_y", nrow = 1,
+             labeller = label_wrap_gen(width = 20)) +
+  labs(title = "Boxplots of all variables, NC census tracts, ACS 2019-2023",
+       x = NULL, y = "Value") +
+  theme_minimal()
+```
+
+Rent burden is roughly symmetric: its mean (50.5%) and median (49.8%) are close, and the histogram is bell-shaped. The other four variables are right-skewed, with a long tail of high values pulling the mean above the median. This is clearest for median income (mean $67,800 vs. median $61,500) and college enrollment (mean 6.9% vs. median 4.9%). The boxplots show 135 outlier tracts for college enrollment. These are the student-dominated tracts discussed in the background.
+
+### Maps of each variable
+
+```{r map-function}
+# All tracts in grey underneath, so removed tracts show as grey
+map_var <- function(var, map_title, legend_title, palette) {
+  tm_shape(nc_all) +
+    tm_polygons(fill = "grey85", col = "grey85", lwd = 0.05) +
+    tm_shape(nc) +
+    tm_polygons(
+      fill        = var,
+      fill.scale  = tm_scale_intervals(style = "quantile", n = 5, values = palette),
+      fill.legend = tm_legend(title = legend_title, position = tm_pos_out("right", "center")),
+      col = "white", lwd = 0.05
+    ) +
+    tm_title(map_title) +
+    tm_credits(map_credit, position = c("left", "bottom"), size = 0.6) +
+    tm_layout(frame = FALSE)
+}
+```
+
+```{r map-rent-burden}
+map_var("rent_burden",
+        "Renter cost burden by census tract, North Carolina, 2019-2023",
+        "Renters paying 30%+ of income (%)", "brewer.yl_or_rd")
+```
+
+```{r map-income}
+map_var("med_income",
+        "Median household income by census tract, North Carolina, 2019-2023",
+        "Median income ($1,000s)", "brewer.greens")
+```
+
+```{r map-student}
+map_var("pct_student",
+        "College and graduate school enrollment by census tract, North Carolina, 2019-2023",
+        "Enrolled in college (%)", "brewer.purples")
+```
+
+```{r map-unemployment}
+map_var("unemp_rate",
+        "Unemployment rate by census tract, North Carolina, 2019-2023",
+        "Unemployment rate (%)", "brewer.oranges")
+```
+
+```{r map-renter}
+map_var("pct_renter",
+        "Share of households that rent by census tract, North Carolina, 2019-2023",
+        "Renter-occupied (%)", "brewer.blues")
+```
+
+```{r county-patterns}
+# County averages of tract values, to help describe the maps
+nc_df |>
+  group_by(county) |>
+  summarize(tracts      = n(),
+            rent_burden = mean(rent_burden),
+            med_income  = mean(med_income),
+            pct_student = mean(pct_student)) |>
+  filter(tracts >= 5) |>
+  arrange(desc(rent_burden)) |>
+  head(10) |>
+  kable(digits = 1,
+        col.names = c("County", "Tracts", "Mean rent burden (%)",
+                      "Mean income ($1,000s)", "Mean college enrolled (%)"),
+        caption = "Ten counties with the highest average tract rent burden (counties with 5+ tracts)")
+```
+
+Rent burden has no single regional pattern. High-burden tracts (dark red) appear in every part of the state: in the cores of the large metro areas, in rural tracts across the eastern Coastal Plain and along the southeast coast. Among counties with at least five tracts in the data, average tract rent burden is highest in **Bladen, Northampton and Brunswick counties** and lowest in **Burke, Catawba and Jackson counties**. Average tract income is highest in **Wake, Chatham and Union counties**, the suburban counties around Raleigh and Charlotte. The ten most student-heavy tracts are in **Guilford, Orange and Forsyth counties**, home to UNC Greensboro and NC A&T, UNC-Chapel Hill, and Wake Forest and Winston-Salem State. Unemployment is highest in parts of the eastern Coastal Plain, and renter share is highest in the urban cores.
+
+## Methods
+
+The analysis has three parts:
+
+1. **Multiple linear regression (Lecture 20).** Rent burden is the dependent variable, and median household income, college enrollment, unemployment rate and renter share are the independent variables. The model is fit with `lm()`, and I interpret each coefficient, its p-value and the adjusted R². Before fitting, I check the correlations between the independent variables, because predictors that are very highly correlated make coefficients hard to interpret.
+2. **Moran's I (Lecture 22).** Neighbors are defined with **queen contiguity** (tracts that share an edge or a corner) using `poly2nb()`, and row-standardized weights are created with `nb2listw()`. Moran's I is calculated for rent burden itself (is rent burden clustered?) and for the regression residuals (does the model miss something spatial?).
+3. **Getis-Ord Gi\* hot-spot analysis (Lecture 22).** Using the same queen neighbors plus each tract itself (that is what makes it Gi\* rather than Gi) with binary weights (`style = "B"`), `localG()` gives a z-score for every tract. Tracts with z above 1.96 are significant hot spots (p < 0.05), and tracts with z below −1.96 are significant cold spots.
+
+# Results
+
+## Correlation between predictors
+
+```{r correlation}
+nc_df |>
+  select(med_income, pct_student, unemp_rate, pct_renter) |>
+  cor() |>
+  round(2) |>
+  kable(caption = "Correlation matrix of the independent variables")
+```
+
+The strongest correlation between any two independent variables is −0.37, between median income and renter share: higher-income tracts have fewer renters. Income and unemployment (−0.34) and college enrollment and renter share (0.33) are the next strongest. No pair is above 0.7, so the variables are not so closely related that they would make the regression coefficients unreliable, and all four are kept in the model.
+
+## Relationships with rent burden
+
+```{r scatterplots, fig.height = 7}
+nc_df |>
+  select(rent_burden, med_income, pct_student, unemp_rate, pct_renter) |>
+  pivot_longer(-rent_burden, names_to = "variable", values_to = "value") |>
+  mutate(variable = factor(var_labels[variable], levels = var_labels[-1])) |>
+  ggplot(aes(x = value, y = rent_burden)) +
+  geom_point(alpha = 0.25, size = 0.8, color = "#3b6e8f") +
+  geom_smooth(method = "lm", color = "#c0392b") +
+  facet_wrap(~ variable, scales = "free_x", ncol = 2) +
+  labs(title = "Rent burden against each independent variable, NC census tracts",
+       x = "Value", y = "Rent burden (%)") +
+  theme_minimal()
+```
+
+## Regression model
+
+```{r regression}
+model <- lm(rent_burden ~ med_income + pct_student + unemp_rate + pct_renter, data = nc)
+summary(model)
+```
+
+```{r regression-table}
+coef_table <- as.data.frame(coef(summary(model))) |>
+  rownames_to_column("Term") |>
+  mutate(Term = case_when(
+    Term == "(Intercept)" ~ "Intercept",
+    Term == "med_income"  ~ "Median household income ($1,000s)",
+    Term == "pct_student" ~ "Enrolled in college (%)",
+    Term == "unemp_rate"  ~ "Unemployment rate (%)",
+    Term == "pct_renter"  ~ "Renter-occupied (%)"
+  ),
+  `Pr(>|t|)` = format.pval(`Pr(>|t|)`, digits = 3, eps = 0.001))
+
+kable(coef_table, digits = 4,
+      col.names = c("Term", "Coefficient", "Std. error", "t value", "p-value"),
+      caption = "Linear regression of rent burden (%) on tract characteristics")
+
+paste("Adjusted R-squared:", round(summary(model)$adj.r.squared, 3))
+```
+
+The model is statistically significant overall (F = 19.86 on 4 and 1,829 degrees of freedom, p < 0.001), and **all four predictors are statistically significant**. However, the **adjusted R² is only 0.040**, meaning the four variables together explain about **4%** of the variation in rent burden between tracts. By the Lecture 20 rule of thumb (below about 30% means barely connected), this is a very weak fit. The typical prediction error (residual standard error) is 14.4 percentage points, almost as large as the standard deviation of rent burden itself (14.7).
+
+- **Median household income** (coefficient −0.083, p < 0.001): each additional $1,000 of median income is associated with a 0.08-percentage-point lower rent burden, so a tract with $10,000 more income has about 0.8 points lower burden. This is the expected direction, and with the largest t-value (−6.31) income is the strongest predictor.
+- **College enrollment** (coefficient 0.144, p < 0.001): each additional percentage point of residents in college is associated with a 0.14-point higher rent burden, so a tract with 10 more points of enrollment has about 1.4 points higher burden. This matches my expectation and the studentification idea.
+- **Unemployment rate** (coefficient 0.275, p = 0.002): each additional point of unemployment is associated with a 0.28-point higher rent burden, as expected.
+- **Renter share** (coefficient −0.085, p < 0.001): each additional percentage point of renter households is associated with a 0.08-point **lower** rent burden. This is the opposite of what I expected. One explanation is that tracts with many renters usually have more apartments and more rental supply, while in owner-dominated tracts the few rentals may be single-family homes with higher rents compared with renters' incomes.
+
+All four effects are statistically significant but small. With 1,834 tracts, even small effects reach significance, so the low R² matters more: most of what makes one tract more burdened than another is not captured by these variables. One reason is that tract median household income includes homeowners, who usually earn more than renters, so it does not measure renters' own incomes well.
+
+## Mapping the residuals
+
+```{r residual-map}
+nc <- nc |>
+  mutate(fitted = fitted(model),
+         resid  = residuals(model))
+
+s <- sd(nc$resid)
+resid_breaks <- c(-Inf, -2 * s, -s, -0.5 * s, 0.5 * s, s, 2 * s, Inf)
+resid_labels <- c(
+  paste0("Over-predicted by more than ", round(2 * s), " pts"),
+  paste0("Over-predicted by ", round(s), " to ", round(2 * s), " pts"),
+  paste0("Over-predicted by ", round(0.5 * s), " to ", round(s), " pts"),
+  paste0("Within ", round(0.5 * s), " pts of prediction"),
+  paste0("Under-predicted by ", round(0.5 * s), " to ", round(s), " pts"),
+  paste0("Under-predicted by ", round(s), " to ", round(2 * s), " pts"),
+  paste0("Under-predicted by more than ", round(2 * s), " pts")
+)
+
+tm_shape(nc_all) +
+  tm_polygons(fill = "grey55", col = "grey55", lwd = 0.05) +
+  tm_shape(nc) +
+  tm_polygons(
+    fill = "resid",
+    fill.scale = tm_scale_intervals(
+      style  = "fixed",
+      breaks = resid_breaks,
+      labels = resid_labels,
+      values = c("#2166ac", "#67a9cf", "#d1e5f0", "#f7f7f7", "#fddbc7", "#ef8a62", "#b2182b")
+    ),
+    fill.legend = tm_legend(title = "Regression residual", position = tm_pos_out("right", "center")),
+    col = "white", lwd = 0.05
+  ) +
+  tm_title("Regression residuals for rent burden, NC census tracts, 2019-2023") +
+  tm_credits(map_credit, position = c("left", "bottom"), size = 0.6) +
+  tm_layout(frame = FALSE)
+```
+
+```{r residual-histogram, fig.height = 4}
+ggplot(nc, aes(x = resid)) +
+  geom_histogram(bins = 40, fill = "#3b6e8f", color = "white") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(title = "Distribution of regression residuals",
+       x = "Residual (percentage points)", y = "Number of tracts") +
+  theme_minimal()
+```
+
+The residuals range from −40.7 to +52.4 percentage points. On the map, large positive and negative residuals are scattered across the state rather than forming large regional blocks, and both colors appear side by side inside the metro areas. Some small groups of under-predicted (red) tracts are visible in metro areas and along the coast, which matches the hot spots below. The residual histogram is centered on zero and roughly bell-shaped, so the model is not systematically over- or under-predicting.
+
+## Moran's I
+
+```{r morans-i}
+nb <- poly2nb(nc, queen = TRUE)
+lw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+
+paste("Tracts with no neighbors:", sum(card(nb) == 0))
+
+moran_burden <- moran.test(nc$rent_burden, lw, zero.policy = TRUE)
+moran_resid  <- moran.test(nc$resid, lw, zero.policy = TRUE)
+
+moran_burden
+moran_resid
+```
+
+```{r moran-table}
+i_burden <- moran_burden$estimate[["Moran I statistic"]]
+i_resid  <- moran_resid$estimate[["Moran I statistic"]]
+
+tibble(
+  Variable       = c("Rent burden", "Regression residuals"),
+  `Moran's I`    = c(i_burden, i_resid),
+  `p-value`      = format.pval(c(moran_burden$p.value, moran_resid$p.value), digits = 3, eps = 0.001),
+  Interpretation = c(moran_strength(i_burden), moran_strength(i_resid))
+) |>
+  kable(digits = 3, caption = "Global Moran's I with queen contiguity neighbors")
+```
+
+Rent burden has a Moran's I of **0.078** (z = 4.65, p < 0.001). By the Lecture 22 rule of thumb, an I between 0 and 0.1 is **barely clustered (close to random)**. The result is statistically significant, but this is the case Lecture 22 warns about: significant but not important. With 1,834 tracts, even a very small amount of clustering reaches significance. Rent burden in one tract is only slightly related to rent burden in neighboring tracts.
+
+The regression residuals have a Moran's I of **0.075** (z = 4.50, p < 0.001), also barely clustered. Because this is almost the same as the I for rent burden itself, the model removed almost none of the spatial pattern, which fits its low R². The clustering is weak, so the overconfident-p-value problem from Lecture 19 is small here, but it is not zero. Sixteen tracts have no neighbors (small islands or tracts surrounded by removed tracts); `zero.policy = TRUE` keeps them without affecting the statistic.
+
+## Hot-spot analysis (Getis-Ord Gi*)
+
+```{r hotspots}
+lw_b <- nb2listw(include.self(nb), style = "B", zero.policy = TRUE)
+gi <- localG(nc$rent_burden, lw_b, zero.policy = TRUE)
+
+hot_levels <- c("Hot spot (99%)", "Hot spot (95%)", "Not significant",
+                "Cold spot (95%)", "Cold spot (99%)")
+
+nc <- nc |>
+  mutate(
+    gi_z = as.numeric(gi),
+    hotspot = case_when(
+      gi_z >=  2.58 ~ "Hot spot (99%)",
+      gi_z >=  1.96 ~ "Hot spot (95%)",
+      gi_z <= -2.58 ~ "Cold spot (99%)",
+      gi_z <= -1.96 ~ "Cold spot (95%)",
+      TRUE          ~ "Not significant"
+    ),
+    hotspot = factor(hotspot, levels = hot_levels)
+  )
+
+tm_shape(nc_all) +
+  tm_polygons(fill = "grey55", col = "grey55", lwd = 0.05) +
+  tm_shape(nc) +
+  tm_polygons(
+    fill = "hotspot",
+    fill.scale = tm_scale_categorical(
+      values = c("#b2182b", "#ef8a62", "#f0f0f0", "#67a9cf", "#2166ac")
+    ),
+    fill.legend = tm_legend(title = "Getis-Ord Gi* result", position = tm_pos_out("right", "center")),
+    col = "white", lwd = 0.05
+  ) +
+  tm_title("Hot spots and cold spots of renter cost burden, NC census tracts, 2019-2023") +
+  tm_credits(map_credit, position = c("left", "bottom"), size = 0.6) +
+  tm_layout(frame = FALSE)
+```
+
+```{r hotspot-summary}
+nc_hot_df <- nc |> st_drop_geometry()
+
+nc_hot_df |>
+  group_by(hotspot) |>
+  summarize(
+    Tracts       = n(),
+    rent_burden  = mean(rent_burden),
+    med_income   = mean(med_income),
+    pct_student  = mean(pct_student),
+    unemp_rate   = mean(unemp_rate),
+    pct_renter   = mean(pct_renter)
+  ) |>
+  kable(digits = 1,
+        col.names = c("Gi* class", "Tracts", "Mean rent burden (%)", "Mean income ($1,000s)",
+                      "Mean college enrolled (%)", "Mean unemployment (%)", "Mean renters (%)"),
+        caption = "Average tract characteristics by hot-spot class")
+```
+
+```{r hotspot-combined}
+# Combine the 95% and 99% classes, so the averages in the text below can be checked here
+nc_hot_df |>
+  mutate(group = case_when(
+    gi_z >=  1.96 ~ "All hot spots (95% + 99%)",
+    gi_z <= -1.96 ~ "All cold spots (95% + 99%)",
+    TRUE          ~ "Not significant"
+  ),
+  group = factor(group, levels = c("All hot spots (95% + 99%)", "Not significant",
+                                   "All cold spots (95% + 99%)"))) |>
+  group_by(group) |>
+  summarize(
+    Tracts      = n(),
+    rent_burden = mean(rent_burden),
+    med_income  = mean(med_income),
+    pct_student = mean(pct_student)
+  ) |>
+  mutate(group = as.character(group)) |>
+  bind_rows(
+    nc_hot_df |>
+      summarize(group = "All tracts", Tracts = n(), rent_burden = mean(rent_burden),
+                med_income = mean(med_income), pct_student = mean(pct_student))
+  ) |>
+  kable(digits = 1,
+        col.names = c("Group", "Tracts", "Mean rent burden (%)", "Mean income ($1,000s)",
+                      "Mean college enrolled (%)"),
+        caption = "Hot and cold spots with the 95% and 99% classes combined (tract averages)")
+```
+
+```{r hotspot-counties}
+# Counties with the most hot-spot and cold-spot tracts
+nc_hot_df |>
+  filter(gi_z >= 1.96) |>
+  count(county, sort = TRUE, name = "Hot-spot tracts") |>
+  head(5) |>
+  kable(caption = "Counties with the most hot-spot tracts")
+
+nc_hot_df |>
+  filter(gi_z <= -1.96) |>
+  count(county, sort = TRUE, name = "Cold-spot tracts") |>
+  head(5) |>
+  kable(caption = "Counties with the most cold-spot tracts")
+```
+
+Even though rent burden is barely clustered statewide, the local Gi\* statistic finds clear pockets. It identifies **72 hot-spot tracts** (25 at 99% confidence and 47 at 95%) and **79 cold-spot tracts** (35 at 99% and 44 at 95%). The other 1,683 tracts are not significant.
+
+- **Hot spots** are concentrated in **Wake, Mecklenburg, Guilford and Watauga counties**, with smaller hot spots in the southeast coast region and on the Outer Banks. Watauga County is home to Appalachian State University in Boone.
+- **Cold spots** are concentrated in **Mecklenburg, Wake, Catawba and Cleveland counties**.
+
+The second table above combines the 95% and 99% classes (the average of all tracts in each group, not an average of the two class averages). It shows what separates them. Hot-spot tracts average **69.9%** rent burden, compared with **33.4%** in cold spots. Hot spots have nearly double the college enrollment (13.1%, compared with 6.9% across all tracts and 6.4% in cold spots), while their average income ($69,500) is about the same as the statewide average. Cold spots are the wealthiest tracts, averaging $90,000, and the 99% cold spots average $101,300.
+
+So the hot spots are not simply low-income areas. They are mostly student and young-renter areas in big metros and college towns. Wake and Mecklenburg contain both many hot spots and many cold spots, which shows that rent burden is very uneven within metro areas: student and urban-core neighborhoods sit only a few miles from affluent suburbs.
+
+# Conclusion
+
+This project asked what explains variation in renter cost burden across North Carolina census tracts in 2019–2023, and where rent burden clusters. Across the 1,834 tracts analyzed, the average tract has **50.5%** of renters paying 30% or more of their income on rent, almost exactly the national figure of about half reported by the Joint Center for Housing Studies (2024). Rent burden is a widespread problem in North Carolina, not one limited to a few places.
+
+**What explains it?** All four variables were statistically significant: rent burden is lower in higher-income tracts and higher in tracts with more college students and more unemployment. But together they explain only about 4% of the variation (adjusted R² = 0.040). This differed from what I expected. I expected income in particular to explain much more, because rent burden is calculated from income (HUD, 2014). The likely reason is that tract median income includes homeowners, so it does not measure renters' own incomes. The negative effect of renter share was also unexpected and may reflect greater rental supply in apartment-heavy areas.
+
+**Where does it cluster?** Statewide, rent burden is only barely clustered (Moran's I = 0.078), so high- and low-burden tracts are fairly mixed across the map. Locally, however, the Gi\* analysis found 72 hot-spot tracts, concentrated in Wake, Mecklenburg, Guilford and Watauga counties, and 79 cold-spot tracts in affluent suburban areas. Hot spots have nearly double the average college enrollment, which supports the studentification idea from Smith and Holt (2007), and the regression found the same student effect.
+
+**What it implies.** Because high burden appears across the whole state, affordability policy cannot focus only on a few regions. The hot spots point to two special cases. Metro and college-town neighborhoods have the highest concentrated burden, but part of it may reflect students' low reported incomes rather than long-term hardship. Coastal areas such as Brunswick County may reflect tourism-driven rental markets. The weak model also shows that income, unemployment and enrollment alone are not enough to predict where renters struggle. Local rent levels and housing supply likely matter a great deal.
+
+**Limitations.** First, the CV filter removed 789 tracts (about 30%), mostly tracts with few renters, so the results represent renter-heavy tracts better than rural and suburban ones. The removed tracts also leave gaps in the neighbor network, which may weaken Moran's I. Second, tract median household income includes owners, so it is an imperfect measure of renters' finances, and it is top-coded at $250,000, which understates income in the wealthiest tracts. Third, results depend on the unit of analysis, and county-level results could look different (the modifiable areal unit problem). Fourth, the 30% rule ignores income level (HUD, 2014), and students' reported incomes understate the support they receive. Fifth, I tested residuals with `moran.test()` as in Lecture 22, which treats the residuals like an ordinary variable. Finally, this is a cross-sectional analysis, so it shows associations, not causes.
+
+**What I would do differently.** I would use median renter household income (ACS table B25119) instead of overall median income and add median gross rent (B25064), since rent levels are the other half of rent burden. I would also try a less strict CV cutoff or a county-level analysis to keep more of the state in the data, and separate out student-dominated tracts to see how the results change without them.
+
+# References
+
+Getis, A., & Ord, J. K. (1992). The analysis of spatial association by use of distance statistics. *Geographical Analysis, 24*(3), 189–206.
+
+Joint Center for Housing Studies of Harvard University. (2024). *America's rental housing 2024*. Harvard University. https://www.jchs.harvard.edu/americas-rental-housing-2024
+
+Smith, D. P., & Holt, L. (2007). Studentification and 'apprentice' gentrifiers within Britain's provincial towns and cities: Extending the meaning of gentrification. *Environment and Planning A, 39*(1), 142–161. https://doi.org/10.1068/a38476
+
+Tobler, W. R. (1970). A computer movie simulating urban growth in the Detroit region. *Economic Geography, 46*, 234–240.
+
+U.S. Census Bureau. (2024). *American Community Survey 5-year estimates, 2019–2023* [Data set]. Retrieved through the Census API with tidycensus.
+
+U.S. Department of Housing and Urban Development, Office of Policy Development and Research. (2014, September 22). Rental burdens: Rethinking affordability measures. *PD&R Edge*. https://www.huduser.gov/portal/node/5796
+
+Walker, K. (2023). *Analyzing US Census data: Methods, maps, and models in R*. CRC Press. https://walker-data.com/census-r
