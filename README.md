@@ -10,4 +10,5 @@ A spatial analysis of 1,834 NC census tracts using ACS 5-year data (2019–2023)
 ![Hot spots of renter cost burden](hotspot-map.png)
 
 [View full report](https://shanysajain.github.io/nc-renter-cost-burden/) · [View R code](analysis.Rmd) 
+
 *Course project, Introduction to Spatial Data Science, UNC-Chapel Hill (Nov 2026)*
